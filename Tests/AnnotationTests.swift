@@ -40,6 +40,8 @@ private enum AnnotationTests {
         try test("text editor and renderer share TextKit bounds without soft wrapping", testTextEditorMatchesRenderer)
         try test("text bounds, hit testing, and rendering cover the same glyph area", testTextBoundsHitTestingAndRendering)
         try test("text re-edit layout and undo redo preserve typography state", testTextReEditAndUndoRedo)
+        try test("export preserves exact pixel resolution across 1x, 1.5x, and 2x base images", testExportPreservesBaseImagePixelResolutionAcrossDPIs)
+        try test("overshooting multi-monitor crops keep background unstretched and annotations aligned", testOvershootCropAlignmentAndHighlightCanvas)
 
         print("AnnotationTests: \(testCount) tests passed")
     }
@@ -917,6 +919,161 @@ private enum AnnotationTests {
         try expect(approximatelyEqual(redone.boundingRect, changedBounds), "redo changed the committed text bounds")
     }
 
+    private static func make8BitCGImage(
+        pixelWidth: Int,
+        pixelHeight: Int,
+        pointSize: NSSize,
+        draw: (CGContext) -> Void
+    ) throws -> NSImage {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw AnnotationTestFailure(message: "could not create 8-bit CGContext")
+        }
+        ctx.scaleBy(
+            x: CGFloat(pixelWidth) / pointSize.width,
+            y: CGFloat(pixelHeight) / pointSize.height
+        )
+        draw(ctx)
+        guard let cg = ctx.makeImage() else {
+            throw AnnotationTestFailure(message: "could not create CGImage from CGContext")
+        }
+        return NSImage(cgImage: cg, size: pointSize)
+    }
+
+    private static func testExportPreservesBaseImagePixelResolutionAcrossDPIs() throws {
+        let pointSize = NSSize(width: 120, height: 80)
+        let rect = element(.rectangle, from: NSPoint(x: 20, y: 15), to: NSPoint(x: 100, y: 65), strokeWidth: 4)
+        rect.color = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+
+        for (scale, pw, ph) in [(1.0, 120, 80), (1.5, 180, 120), (2.0, 240, 160)] as [(CGFloat, Int, Int)] {
+            let base = try make8BitCGImage(pixelWidth: pw, pixelHeight: ph, pointSize: pointSize) { ctx in
+                ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+                ctx.fill(CGRect(origin: .zero, size: pointSize))
+            }
+            let exported = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: base, annotations: [rect])
+            guard let outCG = exported.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                throw AnnotationTestFailure(message: "exported image had no CGImage at scale \(scale)")
+            }
+            try expect(
+                outCG.width == pw && outCG.height == ph,
+                "scale \(scale) changed pixel dimensions from \(pw)x\(ph) to \(outCG.width)x\(outCG.height)"
+            )
+            try expect(
+                outCG.bitsPerComponent == 8,
+                "8-bit screenshot export unexpectedly changed bitsPerComponent to \(outCG.bitsPerComponent)"
+            )
+            try expect(
+                approximatelyEqual(exported.size, pointSize),
+                "scale \(scale) changed point size to \(exported.size)"
+            )
+
+            // Verify the red rectangle borders landed at exact x=20 and x=100.
+            let leftBorder = try color(in: exported, at: NSPoint(x: 20, y: 40))
+            let rightBorder = try color(in: exported, at: NSPoint(x: 100, y: 40))
+            let center = try color(in: exported, at: NSPoint(x: 60, y: 40))
+            try expect(leftBorder.redComponent > 0.8 && leftBorder.greenComponent < 0.2, "left border missing at scale \(scale)")
+            try expect(rightBorder.redComponent > 0.8 && rightBorder.greenComponent < 0.2, "right border missing at scale \(scale)")
+            try expect(center.redComponent > 0.9 && center.greenComponent > 0.9 && center.blueComponent > 0.9, "interior not white at scale \(scale)")
+        }
+    }
+
+    private static func testOvershootCropAlignmentAndHighlightCanvas() throws {
+        let viewBounds = NSRect(x: 0, y: 0, width: 400, height: 200)
+        let screenshot = try make8BitCGImage(pixelWidth: 800, pixelHeight: 400, pointSize: viewBounds.size) { ctx in
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(viewBounds)
+            // Target column 1 (for right-edge overshoot): screen X [320, 360]
+            ctx.setFillColor(CGColor(srgbRed: 0.1, green: 0.8, blue: 0.2, alpha: 1))
+            ctx.fill(CGRect(x: 320, y: 40, width: 40, height: 120))
+            // Target column 2 (for left-edge overshoot): screen X [120, 160]
+            ctx.fill(CGRect(x: 120, y: 40, width: 40, height: 120))
+        }
+        guard let cgScreenshot = screenshot.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw AnnotationTestFailure(message: "missing cgScreenshot")
+        }
+
+        // Case A: Right-edge multi-monitor overshoot (exact Slack bug repro)
+        let rightSelection = NSRect(x: 40, y: 20, width: 480, height: 160) // overshoots 400 by 120pt
+        let rightBox = element(.rectangle, from: NSPoint(x: 280, y: 20), to: NSPoint(x: 320, y: 140), strokeWidth: 4)
+        rightBox.color = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+
+        guard let rightPlan = SelectionGeometry.cropPlan(
+            selectionRect: rightSelection,
+            viewBounds: viewBounds,
+            pixelWidth: cgScreenshot.width,
+            pixelHeight: cgScreenshot.height
+        ), let rightCroppedCG = cgScreenshot.cropping(to: rightPlan.pixelRect) else {
+            throw AnnotationTestFailure(message: "right-overshoot cropPlan failed")
+        }
+        let rightBase = NSImage(cgImage: rightCroppedCG, size: rightPlan.pointRect.size)
+        let rightExport = AnnotationRenderer.renderAnnotationsOntoImage(
+            baseImage: rightBase,
+            annotations: [rightBox],
+            annotationOrigin: rightPlan.annotationOrigin
+        )
+        guard let rightOutCG = rightExport.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw AnnotationTestFailure(message: "right export missing CGImage")
+        }
+        try expect(
+            rightOutCG.width == 720 && rightOutCG.height == 320,
+            "right-overshoot export had wrong pixels: \(rightOutCG.width)x\(rightOutCG.height)"
+        )
+        try expect(
+            approximatelyEqual(rightExport.size, NSSize(width: 360, height: 160)),
+            "right-overshoot export stretched point size: \(rightExport.size)"
+        )
+        // Red borders stay aligned with screen X 320/360 -> output X 280/320, green column fills output X 300.
+        let rightLeftEdge = try color(in: rightExport, at: NSPoint(x: 280, y: 80))
+        let rightRightEdge = try color(in: rightExport, at: NSPoint(x: 320, y: 80))
+        let rightColumnCenter = try color(in: rightExport, at: NSPoint(x: 300, y: 80))
+        try expect(rightLeftEdge.redComponent > 0.8 && rightLeftEdge.greenComponent < 0.2, "right-overshoot left border shifted off x=280")
+        try expect(rightRightEdge.redComponent > 0.8 && rightRightEdge.greenComponent < 0.2, "right-overshoot right border shifted off x=320")
+        try expect(rightColumnCenter.greenComponent > 0.65 && rightColumnCenter.redComponent < 0.25, "green target column stretched away from x=300")
+
+        // Case B: Left-edge multi-monitor overshoot (non-zero annotationOrigin)
+        let leftSelection = NSRect(x: -60, y: 20, width: 300, height: 160) // clips 60pt on left
+        let leftBox = element(.rectangle, from: NSPoint(x: 180, y: 20), to: NSPoint(x: 220, y: 140), strokeWidth: 4)
+        leftBox.color = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        let highlight = element(.highlight, from: NSPoint(x: 180, y: 20), to: NSPoint(x: 220, y: 140))
+
+        guard let leftPlan = SelectionGeometry.cropPlan(
+            selectionRect: leftSelection,
+            viewBounds: viewBounds,
+            pixelWidth: cgScreenshot.width,
+            pixelHeight: cgScreenshot.height
+        ), let leftCroppedCG = cgScreenshot.cropping(to: leftPlan.pixelRect) else {
+            throw AnnotationTestFailure(message: "left-overshoot cropPlan failed")
+        }
+        let leftBase = NSImage(cgImage: leftCroppedCG, size: leftPlan.pointRect.size)
+        let leftExport = AnnotationRenderer.renderAnnotationsOntoImage(
+            baseImage: leftBase,
+            annotations: [highlight, leftBox],
+            annotationOrigin: leftPlan.annotationOrigin
+        )
+        try expect(
+            approximatelyEqual(leftExport.size, NSSize(width: 240, height: 160)),
+            "left-overshoot export stretched point size: \(leftExport.size)"
+        )
+        // Screen X [120, 160] maps directly to output X [120, 160] when left 60pt was clipped.
+        let leftBoxLeftEdge = try color(in: leftExport, at: NSPoint(x: 120, y: 80))
+        let leftBoxRightEdge = try color(in: leftExport, at: NSPoint(x: 160, y: 80))
+        let leftColumnCenter = try color(in: leftExport, at: NSPoint(x: 140, y: 80))
+        let farRightDimmed = try color(in: leftExport, at: NSPoint(x: 230, y: 80))
+        try expect(leftBoxLeftEdge.redComponent > 0.8 && leftBoxLeftEdge.greenComponent < 0.2, "left-overshoot left border shifted off x=120")
+        try expect(leftBoxRightEdge.redComponent > 0.8 && leftBoxRightEdge.greenComponent < 0.2, "left-overshoot right border shifted off x=160")
+        try expect(leftColumnCenter.greenComponent > 0.65 && leftColumnCenter.redComponent < 0.25, "left-overshoot green column misaligned")
+        // Highlight canvas must cover the rightmost pixels even when annotationOrigin.x < 0.
+        try expect(farRightDimmed.redComponent < 0.75, "highlight dimming did not cover the right edge of a left-clipped export")
+    }
+
     private static func element(
         _ tool: AnnotationTool,
         from start: NSPoint,
@@ -1052,6 +1209,11 @@ private enum AnnotationTests {
 
     private static func approximatelyEqual(_ lhs: CGFloat, _ rhs: CGFloat, tolerance: CGFloat = 0.01) -> Bool {
         abs(lhs - rhs) <= tolerance
+    }
+
+    private static func approximatelyEqual(_ lhs: NSSize, _ rhs: NSSize, tolerance: CGFloat = 0.01) -> Bool {
+        approximatelyEqual(lhs.width, rhs.width, tolerance: tolerance) &&
+            approximatelyEqual(lhs.height, rhs.height, tolerance: tolerance)
     }
 
     private static func approximatelyEqual(_ lhs: NSRect, _ rhs: NSRect, tolerance: CGFloat = 0.01) -> Bool {

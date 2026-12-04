@@ -16,7 +16,12 @@ enum OverlayAction {
 // (receive keyboard events via responder chain) WITHOUT activating the app.
 // This preserves other windows' focus state and shadows — same technique as Raycast.
 class OverlayWindow: NSPanel {
-    init(contentRect: NSRect, screenshot: NSImage, onAction: @escaping (OverlayAction) -> Void) {
+    init(
+        contentRect: NSRect,
+        screenshot: NSImage,
+        screen: NSScreen? = nil,
+        onAction: @escaping (OverlayAction) -> Void
+    ) {
         super.init(
             contentRect: contentRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -36,8 +41,17 @@ class OverlayWindow: NSPanel {
 
         // contentView frame must be zero-origin (relative to window, not screen)
         let viewFrame = NSRect(origin: .zero, size: contentRect.size)
-        let overlayView = OverlayView(frame: viewFrame, screenshot: screenshot, onAction: onAction)
+        let overlayView = OverlayView(
+            frame: viewFrame,
+            screenshot: screenshot,
+            capturedScreen: screen,
+            onAction: onAction
+        )
         self.contentView = overlayView
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
     }
 
     // Allow the panel to become key so it receives keyboard events via normal responder chain.
@@ -89,6 +103,7 @@ enum InteractionMode: Equatable {
 class OverlayView: NSView {
 
     let screenshot: NSImage
+    let capturedScreen: NSScreen?
     let onAction: (OverlayAction) -> Void
     var onScreenChange: (() -> Void)?
 
@@ -165,8 +180,14 @@ class OverlayView: NSView {
     var windowFrames: [NSRect] = []
     var hoveredWindowFrame: NSRect? = nil
 
-    init(frame: NSRect, screenshot: NSImage, onAction: @escaping (OverlayAction) -> Void) {
+    init(
+        frame: NSRect,
+        screenshot: NSImage,
+        capturedScreen: NSScreen? = nil,
+        onAction: @escaping (OverlayAction) -> Void
+    ) {
         self.screenshot = screenshot
+        self.capturedScreen = capturedScreen
         self.onAction = onAction
         super.init(frame: frame)
 
@@ -318,28 +339,22 @@ class OverlayView: NSView {
 
         guard let cgImage = screenshot.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
 
-        // Use actual CGImage pixel dimensions for scale, not NSBitmapImageRep.pixelsWide
-        // which can differ from cgImage dimensions on non-standard DPI configurations (e.g. 4K at 1x)
-        let viewWidth = bounds.width
-        let viewHeight = bounds.height
-        let scaleX = CGFloat(cgImage.width) / viewWidth
-        let scaleY = CGFloat(cgImage.height) / viewHeight
+        guard let plan = SelectionGeometry.cropPlan(
+            selectionRect: selectionRect,
+            viewBounds: bounds,
+            pixelWidth: cgImage.width,
+            pixelHeight: cgImage.height
+        ) else { return nil }
 
-        let imageRect = CGRect(
-            x: selectionRect.origin.x * scaleX,
-            y: (viewHeight - selectionRect.origin.y - selectionRect.height) * scaleY,
-            width: selectionRect.width * scaleX,
-            height: selectionRect.height * scaleY
-        )
+        guard let croppedCG = cgImage.cropping(to: plan.pixelRect) else { return nil }
 
-        guard let croppedCG = cgImage.cropping(to: imageRect) else { return nil }
-
-        let baseImage = NSImage(cgImage: croppedCG, size: NSSize(width: selectionRect.width, height: selectionRect.height))
+        let baseImage = NSImage(cgImage: croppedCG, size: plan.pointRect.size)
 
         if !annoState.elements.isEmpty {
             return AnnotationRenderer.renderAnnotationsOntoImage(
                 baseImage: baseImage,
-                annotations: annoState.elements
+                annotations: annoState.elements,
+                annotationOrigin: plan.annotationOrigin
             )
         }
 
@@ -471,19 +486,21 @@ class OverlayView: NSView {
         if type == .scrollCapture {
             // Crop a clean first frame from the original screenshot (no UI controls)
             guard let cgImage = screenshot.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-            let viewWidth = bounds.width
-            let viewHeight = bounds.height
-            let scaleX = CGFloat(cgImage.width) / viewWidth
-            let scaleY = CGFloat(cgImage.height) / viewHeight
-            let imageRect = CGRect(
-                x: selectionRect.origin.x * scaleX,
-                y: (viewHeight - selectionRect.origin.y - selectionRect.height) * scaleY,
-                width: selectionRect.width * scaleX,
-                height: selectionRect.height * scaleY
+            guard let plan = SelectionGeometry.cropPlan(
+                selectionRect: selectionRect,
+                viewBounds: bounds,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height
+            ) else { return }
+            guard let croppedCG = cgImage.cropping(to: plan.pixelRect) else { return }
+            let firstFrame = NSImage(cgImage: croppedCG, size: plan.pointRect.size)
+            let clampedScreenRect = NSRect(
+                x: plan.pointRect.origin.x + windowOrigin.x,
+                y: plan.pointRect.origin.y + windowOrigin.y,
+                width: plan.pointRect.width,
+                height: plan.pointRect.height
             )
-            guard let croppedCG = cgImage.cropping(to: imageRect) else { return }
-            let firstFrame = NSImage(cgImage: croppedCG, size: NSSize(width: selectionRect.width, height: selectionRect.height))
-            onAction(.scrollCapture(screenRect, firstFrame))
+            onAction(.scrollCapture(clampedScreenRect, firstFrame))
             return
         }
 
@@ -501,7 +518,9 @@ class OverlayView: NSView {
         // Determine which screen this overlay covers.
         // At init time window may not be set yet, so we fall back to mouse location.
         let overlayScreen: NSScreen
-        if let ws = window?.screen {
+        if let cs = capturedScreen {
+            overlayScreen = cs
+        } else if let ws = window?.screen {
             overlayScreen = ws
         } else {
             let mouseLocation = NSEvent.mouseLocation
@@ -1380,12 +1399,12 @@ class OverlayView: NSView {
             annoState.nextMarkerNumber = 1
             selectionRect = .zero
             hoveredWindowFrame = nil
-            mode = .drawing; drawStart = point
+            mode = .drawing; drawStart = SelectionGeometry.clampPoint(point, to: bounds)
             needsDisplay = true
 
         case .idle:
             hoveredWindowFrame = nil
-            mode = .drawing; drawStart = point; selectionRect = .zero; needsDisplay = true
+            mode = .drawing; drawStart = SelectionGeometry.clampPoint(point, to: bounds); selectionRect = .zero; needsDisplay = true
 
         default: break
         }
@@ -1396,26 +1415,32 @@ class OverlayView: NSView {
 
         switch mode {
         case .drawing:
-            let snappedPoint = snapToWindows(point: point)
-            let snappedStart = snapToWindows(point: drawStart)
-            selectionRect = normalizedRect(from: snappedStart, to: snappedPoint); needsDisplay = true
+            let clampedPoint = SelectionGeometry.clampPoint(point, to: bounds)
+            let snappedPoint = snapToWindows(point: clampedPoint)
+            let snappedStart = snapToWindows(point: SelectionGeometry.clampPoint(drawStart, to: bounds))
+            selectionRect = SelectionGeometry.clampRect(normalizedRect(from: snappedStart, to: snappedPoint), to: bounds)
+            needsDisplay = true
 
         case .moving:
-            selectionRect.origin = NSPoint(x: point.x - moveOffset.x, y: point.y - moveOffset.y)
+            let proposedOrigin = NSPoint(x: point.x - moveOffset.x, y: point.y - moveOffset.y)
+            selectionRect.origin = SelectionGeometry.clampMovedOrigin(proposedOrigin, size: selectionRect.size, in: bounds)
+            selectionRect = SelectionGeometry.clampRect(selectionRect, to: bounds)
             removeAllPanels(); needsDisplay = true
 
         case .resizing(let handle):
-            let anchor = resizeAnchor
+            let clampedPoint = SelectionGeometry.clampPoint(point, to: bounds)
+            let anchor = SelectionGeometry.clampPoint(resizeAnchor, to: bounds)
             switch handle {
             case .topLeft, .topRight, .bottomLeft, .bottomRight:
-                selectionRect = normalizedRect(from: anchor, to: point)
+                selectionRect = normalizedRect(from: anchor, to: clampedPoint)
             case .top, .bottom:
-                let nr = normalizedRect(from: anchor, to: NSPoint(x: anchor.x + selectionRect.width, y: point.y))
+                let nr = normalizedRect(from: anchor, to: NSPoint(x: anchor.x + selectionRect.width, y: clampedPoint.y))
                 selectionRect = NSRect(x: selectionRect.origin.x, y: nr.origin.y, width: selectionRect.width, height: nr.height)
             case .left, .right:
-                let nr = normalizedRect(from: anchor, to: NSPoint(x: point.x, y: anchor.y + selectionRect.height))
-                selectionRect = NSRect(x: nr.origin.x, y: selectionRect.origin.y, width: nr.width, height: selectionRect.height)
+                let nr = normalizedRect(from: anchor, to: NSPoint(x: clampedPoint.x, y: anchor.y + selectionRect.height))
+                selectionRect = NSRect(x: nr.origin.x, y: selectionRect.origin.y, width: nr.width, height: nr.height)
             }
+            selectionRect = SelectionGeometry.clampRect(selectionRect, to: bounds)
             removeAllPanels(); needsDisplay = true
 
         case .drawingAnnotation:
@@ -1468,7 +1493,7 @@ class OverlayView: NSView {
                 autoCopyIfEnabled()
             } else if let winFrame = windowFrameAt(point: drawStart) {
                 // Click without drag: snap selection to the window under cursor
-                selectionRect = winFrame
+                selectionRect = SelectionGeometry.clampRect(winFrame, to: bounds)
                 mode = .selected
                 enterSelectMode()
                 autoCopyIfEnabled()
@@ -1764,10 +1789,10 @@ class OverlayView: NSView {
             if mode == .selected {
                 let nudge: CGFloat = 10
                 switch event.keyCode {
-                case 123: selectionRect.origin.x -= nudge; refreshPanels()
-                case 124: selectionRect.origin.x += nudge; refreshPanels()
-                case 125: selectionRect.origin.y -= nudge; refreshPanels()
-                case 126: selectionRect.origin.y += nudge; refreshPanels()
+                case 123: nudgeSelection(dx: -nudge, dy: 0)
+                case 124: nudgeSelection(dx: nudge, dy: 0)
+                case 125: nudgeSelection(dx: 0, dy: -nudge)
+                case 126: nudgeSelection(dx: 0, dy: nudge)
                 default: break
                 }
             }
@@ -1788,15 +1813,29 @@ class OverlayView: NSView {
                 if mode == .selected {
                     let nudge: CGFloat = 1
                     switch event.keyCode {
-                    case 123: selectionRect.origin.x -= nudge; refreshPanels()
-                    case 124: selectionRect.origin.x += nudge; refreshPanels()
-                    case 125: selectionRect.origin.y -= nudge; refreshPanels()
-                    case 126: selectionRect.origin.y += nudge; refreshPanels()
+                    case 123: nudgeSelection(dx: -nudge, dy: 0)
+                    case 124: nudgeSelection(dx: nudge, dy: 0)
+                    case 125: nudgeSelection(dx: 0, dy: -nudge)
+                    case 126: nudgeSelection(dx: 0, dy: nudge)
                     default: break
                     }
                 }
             }
         }
+    }
+
+    private func nudgeSelection(dx: CGFloat, dy: CGFloat) {
+        let proposedOrigin = NSPoint(
+            x: selectionRect.origin.x + dx,
+            y: selectionRect.origin.y + dy
+        )
+        selectionRect.origin = SelectionGeometry.clampMovedOrigin(
+            proposedOrigin,
+            size: selectionRect.size,
+            in: bounds
+        )
+        selectionRect = SelectionGeometry.clampRect(selectionRect, to: bounds)
+        refreshPanels()
     }
 
     // MARK: - Modifier Key Events (Shift to toggle color format)

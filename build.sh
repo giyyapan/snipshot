@@ -89,6 +89,7 @@ swiftc \
     "$PROJECT_DIR/Snipshot/SecureInputRecovery.swift" \
     "$PROJECT_DIR/Snipshot/SafeFont.swift" \
     "$PROJECT_DIR/Snipshot/UIComponents.swift" \
+    "$PROJECT_DIR/Snipshot/SelectionGeometry.swift" \
     "$PROJECT_DIR/Snipshot/OverlayWindow.swift" \
     "$PROJECT_DIR/Snipshot/OverlayPanels.swift" \
     "$PROJECT_DIR/Snipshot/OCRMode.swift" \

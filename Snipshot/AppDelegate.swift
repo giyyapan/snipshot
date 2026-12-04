@@ -479,19 +479,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         let nsImage = NSImage(cgImage: cgImage, size: screen.frame.size)
         logMessage("Screenshot captured: \(Int(nsImage.size.width))x\(Int(nsImage.size.height))")
         DispatchQueue.main.async {
-            self.showOverlay(with: nsImage)
+            self.showOverlay(with: nsImage, on: screen)
         }
     }
 
 
-    private func showOverlay(with screenshot: NSImage) {
-        // Use the screen where the mouse cursor is, not the main/focused screen
-        let mouseLocation = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main else { return }
-
+    private func showOverlay(with screenshot: NSImage, on screen: NSScreen) {
         overlayWindow = OverlayWindow(
             contentRect: screen.frame,
-            screenshot: screenshot
+            screenshot: screenshot,
+            screen: screen
         ) { [weak self] action in
             self?.handleOverlayAction(action)
         }

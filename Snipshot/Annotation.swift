@@ -951,7 +951,8 @@ class AnnotationRenderer {
         selectionOrigin: NSPoint,
         isSelected: Bool,
         mosaicSource: AnnotationMosaicSource? = nil,
-        selectionSize: NSSize? = nil
+        selectionSize: NSSize? = nil,
+        highlightCanvas: NSRect? = nil
     ) {
         let ox = selectionOrigin.x
         let oy = selectionOrigin.y
@@ -971,7 +972,13 @@ class AnnotationRenderer {
             }
         case .highlight:
             if let selectionSize {
-                drawHighlight(element: element, ox: ox, oy: oy, selectionSize: selectionSize)
+                drawHighlight(
+                    element: element,
+                    ox: ox,
+                    oy: oy,
+                    selectionSize: selectionSize,
+                    canvasRect: highlightCanvas
+                )
             }
         }
 
@@ -1128,8 +1135,14 @@ class AnnotationRenderer {
         ctx.restoreGState()
     }
 
-    private static func drawHighlight(element: AnnotationElement, ox: CGFloat, oy: CGFloat, selectionSize: NSSize) {
-        let canvas = NSRect(x: ox, y: oy, width: selectionSize.width, height: selectionSize.height)
+    private static func drawHighlight(
+        element: AnnotationElement,
+        ox: CGFloat,
+        oy: CGFloat,
+        selectionSize: NSSize,
+        canvasRect: NSRect? = nil
+    ) {
+        let canvas = canvasRect ?? NSRect(x: ox, y: oy, width: selectionSize.width, height: selectionSize.height)
         let proposedFocus = element.normalizedRect.offsetBy(dx: ox, dy: oy)
         let focus = canvas.intersection(proposedFocus)
         guard !focus.isNull, focus.width > 0, focus.height > 0 else { return }
@@ -1435,43 +1448,126 @@ class AnnotationRenderer {
     }
 
     // MARK: - Render annotations onto an image for export
-    static func renderAnnotationsOntoImage(baseImage: NSImage, annotations: [AnnotationElement]) -> NSImage {
+    static func renderAnnotationsOntoImage(
+        baseImage: NSImage,
+        annotations: [AnnotationElement],
+        annotationOrigin: NSPoint = .zero
+    ) -> NSImage {
         let size = baseImage.size
-        let result = NSImage(size: size)
-        result.lockFocus()
+        guard size.width > 0, size.height > 0 else { return baseImage }
 
-        baseImage.draw(in: NSRect(origin: .zero, size: size))
+        let baseCG = baseImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let pixelWidth = max(1, baseCG?.width ?? Int(ceil(size.width)))
+        let pixelHeight = max(1, baseCG?.height ?? Int(ceil(size.height)))
+        let useFloat16 = (baseCG?.bitsPerComponent == 16) && (baseCG?.bitmapInfo.contains(.floatComponents) == true)
+        let bitsPerSample = useFloat16 ? 16 : 8
+        let bitmapFormat: NSBitmapImageRep.Format = useFloat16 ? .floatingPointSamples : []
 
-        if let context = NSGraphicsContext.current {
-            // Export from the already-cropped frozen selection. This keeps the
-            // Mosaic source in the same local coordinate space as its target
-            // and prevents screen-space offsets from selecting unrelated pixels.
-            let mosaicSource = AnnotationMosaicSource(
-                image: baseImage,
-                selectionOriginInImage: .zero
+        // Render into an explicit NSBitmapImageRep sized to baseImage's pixels and
+        // point size instead of NSImage.lockFocus(). This avoids NSScreen.main's
+        // backing scale distorting mixed-DPI external monitor exports while also
+        // preserving the base CTM required for shadow/glow blur radii and the
+        // source display's color space.
+        let makeBitmap: (Int, NSBitmapImageRep.Format) -> NSBitmapImageRep? = { bps, fmt in
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelWidth,
+                pixelsHigh: pixelHeight,
+                bitsPerSample: bps,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bitmapFormat: fmt,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
             )
-            // Draw mosaic elements first (bottom layer) so they only pixelate the original image
-            for element in annotations where element.tool == .mosaic {
-                draw(
-                    element: element,
-                    in: context,
-                    selectionOrigin: .zero,
-                    isSelected: false,
-                    mosaicSource: mosaicSource,
-                    selectionSize: size
-                )
-            }
-            // Spotlight is a single background effect: render after mosaic but before ordinary annotations.
-            for element in annotations where element.tool == .highlight {
-                draw(element: element, in: context, selectionOrigin: .zero, isSelected: false, selectionSize: size)
-            }
-            // Draw all other annotations on top
-            for element in annotations where element.tool != .mosaic && element.tool != .highlight {
-                draw(element: element, in: context, selectionOrigin: .zero, isSelected: false, selectionSize: size)
-            }
         }
 
-        result.unlockFocus()
+        guard let rawBitmap = makeBitmap(bitsPerSample, bitmapFormat) ?? makeBitmap(8, []) else {
+            return baseImage
+        }
+
+        let targetBitmap: NSBitmapImageRep = {
+            if let cs = baseCG?.colorSpace, cs.model == .rgb,
+               let nsColorSpace = NSColorSpace(cgColorSpace: cs),
+               let retagged = rawBitmap.retagging(with: nsColorSpace) {
+                retagged.size = size
+                if NSGraphicsContext(bitmapImageRep: retagged) != nil {
+                    return retagged
+                }
+            }
+            rawBitmap.size = size
+            if NSGraphicsContext(bitmapImageRep: rawBitmap) != nil {
+                return rawBitmap
+            }
+            if let fallback = makeBitmap(8, []) {
+                fallback.size = size
+                return fallback
+            }
+            return rawBitmap
+        }()
+
+        guard let context = NSGraphicsContext(bitmapImageRep: targetBitmap) else {
+            return baseImage
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+
+        if let baseCG {
+            context.cgContext.draw(baseCG, in: CGRect(origin: .zero, size: size))
+        } else {
+            baseImage.draw(in: NSRect(origin: .zero, size: size))
+        }
+
+        // Export from the already-cropped frozen selection. This keeps the
+        // Mosaic source in the same local coordinate space as its target
+        // and prevents screen-space offsets from selecting unrelated pixels.
+        let mosaicSource = AnnotationMosaicSource(
+            image: baseImage,
+            selectionOriginInImage: annotationOrigin
+        )
+        let canvasRect = NSRect(origin: .zero, size: size)
+        // Draw mosaic elements first (bottom layer) so they only pixelate the original image
+        for element in annotations where element.tool == .mosaic {
+            draw(
+                element: element,
+                in: context,
+                selectionOrigin: annotationOrigin,
+                isSelected: false,
+                mosaicSource: mosaicSource,
+                selectionSize: size,
+                highlightCanvas: canvasRect
+            )
+        }
+        // Spotlight is a single background effect: render after mosaic but before ordinary annotations.
+        for element in annotations where element.tool == .highlight {
+            draw(
+                element: element,
+                in: context,
+                selectionOrigin: annotationOrigin,
+                isSelected: false,
+                selectionSize: size,
+                highlightCanvas: canvasRect
+            )
+        }
+        // Draw all other annotations on top
+        for element in annotations where element.tool != .mosaic && element.tool != .highlight {
+            draw(
+                element: element,
+                in: context,
+                selectionOrigin: annotationOrigin,
+                isSelected: false,
+                selectionSize: size,
+                highlightCanvas: canvasRect
+            )
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        let result = NSImage(size: size)
+        result.addRepresentation(targetBitmap)
         return result
     }
 }
