@@ -90,13 +90,17 @@ By adopting the manual scroll and Vision-based stitching approach, Snipshot can 
 
 The production stitching path now treats Vision registration as a candidate rather than proof of a valid match:
 
+- The overlay supplies the first frame from a full-display image. On Retina, a selection can have half-point edges, but `CGWindowListCreateImage` can truncate fractional request sizes in points: a 244.5 × 180.5 pt selection yielded 488 × 360 px instead of 489 × 361 px. `ScrollCaptureRegion` requests the enclosing integral point rectangle, then uses `SelectionGeometry.cropPlan` to remove padding at the actual capture resolution. Never stretch a frame or ignore a real resolution change.
+- Sampling starts on the first 125 ms timer tick after the overlay closes. Waiting 400 ms before starting the old 250 ms timer could lose the entire overlap during the first gesture.
 - Registration and overlap checks use a centered region that excludes the outer 8% horizontally and 12% vertically, reducing the influence of scrollbars and common sticky header/footer layouts.
-- Candidate matches must preserve frame pixel geometry, stay within the horizontal-motion limit, retain at least 25% overlap, pass a normalized grayscale residual threshold, and be sufficiently better than nearby alternatives.
-- Rejected frames do not replace the last trusted reference frame. This prevents one animation, notification, or ambiguous frame from poisoning later registrations.
-- Vision subpixel offsets are converted once to consistently rounded backing pixels before position tracking or image cropping. Actual `CGImage` dimensions remain the compositing source of truth.
+- Candidate matches must preserve frame pixel geometry, stay within the horizontal-motion limit, retain at least 25% overlap, pass a normalized grayscale residual threshold, and be sufficiently better than nearby alternatives. Sparse text can pass with a smaller gap only when its residual is at most a quarter of the runner-up and the gap is at least 0.002. Flat or tied matches still fail.
+- A unique, zero-residual match counts even at 1–2 px. Rejected frames and uncounted tiny movements do not replace the last trusted reference, so repeated small steps can still accumulate. A stationary frame never adds pixels.
+- Vision's estimate is refined on native pixel rows. The analyzer reduces the column count and samples rows instead of rescaling the vertical axis. Actual `CGImage` dimensions remain the compositing source of truth.
 - Direction locking commits all trusted movement observed before the lock. Reverse scrolling requires two consecutive trusted measurements before it can crop confirmed output.
 - Frame processing uses a bounded serial queue. Copy and Save stop sampling and drain all accepted work before exporting a stable image.
 - Per-frame logs include the frame index, raw horizontal and vertical transform, refined vertical delta, overlap, best/second-best residual, decision reason, and position state. Raw frame pixels are not written to disk.
+
+Run `bash Tests/run_stitching_tests.sh` on macOS. The image tests compare a full-display first crop with subsequent integral-point samples at a negative display origin, run Vision and the serial stitcher in both directions, then compare preview height and every output pixel with the original document. For a manual check, select a scrollable list with an odd pixel width or height and scroll in small steps. In `~/snipshot_debug.log`, distinguish `frame_geometry_changed` (different frame sizes), `horizontal_movement` (registration drift), and `region_too_small` (not enough content to analyze).
 
 These checks intentionally prefer rejecting a questionable frame over silently producing a corrupt image. Manual UI testing is still required to tune thresholds across real applications, especially pages with large central animations, highly repetitive content, very small capture regions, or scrolling so fast that less than 25% of adjacent frames overlaps.
 

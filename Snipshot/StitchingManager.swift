@@ -11,7 +11,6 @@ final class StitchingManager {
     private(set) var lockedDirection: ScrollDirection = .unknown
 
     var onUpdate: ((NSImage) -> Void)?
-    var onDirectionLocked: ((ScrollDirection) -> Void)?
     var onFrameRejected: ((StitchMatchRejection) -> Void)?
 
     private var trustedCGImage: CGImage?
@@ -142,7 +141,8 @@ final class StitchingManager {
             return
 
         case .ignoredSmallMovement:
-            trustedCGImage = current
+            // Keep the reference until the movement is counted. Replacing it here
+            // would discard every step of a slow 1–2 px trackpad scroll.
             logMessage("[Stitch] Ignore reason=small_movement \(diagnostic)")
             return
 
@@ -157,7 +157,7 @@ final class StitchingManager {
     private func detectOffset(previous: CGImage, current: CGImage) -> CGAffineTransform? {
         guard let previousROI = ImageOverlapAnalyzer.stableRegion(of: previous),
               let currentROI = ImageOverlapAnalyzer.stableRegion(of: current) else {
-            reject(.frameGeometryChanged, details: "frame=\(frameIndex) reason=invalid_stable_roi")
+            reject(.regionTooSmall, details: "frame=\(frameIndex) size=\(current.width)x\(current.height)")
             return nil
         }
 
@@ -178,13 +178,6 @@ final class StitchingManager {
     }
 
     private func apply(_ update: StitchPositionUpdate, currentCGImage: CGImage) {
-        if let direction = update.lockedDirection {
-            DispatchQueue.main.async { [weak self] in
-                self?.lockedDirection = direction
-                self?.onDirectionLocked?(direction)
-            }
-        }
-
         switch update.action {
         case .none:
             return
@@ -290,10 +283,12 @@ final class StitchingManager {
     private func publishCurrentImage() {
         guard let result = makeResultImage(), let cgImage = stitchedCGImage else { return }
         let pixelHeight = CGFloat(cgImage.height)
+        let direction = positionTracker.direction
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.stitchedImage = result
             self.stitchedPixelHeight = pixelHeight
+            self.lockedDirection = direction
             self.onUpdate?(result)
         }
     }
@@ -322,7 +317,6 @@ enum ImageOverlapAnalyzer {
         let width: Int
         let height: Int
         let pixels: [UInt8]
-        let verticalScale: Double
     }
 
     /// Removes edges and the top/bottom bands most likely to contain scrollbars,
@@ -350,8 +344,9 @@ enum ImageOverlapAnalyzer {
               previousGray.width == currentGray.width,
               previousGray.height == currentGray.height else { return nil }
 
-        let baseDelta = Int((candidateVerticalDelta * previousGray.verticalScale).rounded())
-        let candidateDeltas = Array(Set((-4...4).map { baseDelta + $0 })).sorted()
+        guard candidateVerticalDelta.isFinite, abs(candidateVerticalDelta) < Double(previous.height) else { return nil }
+        let baseDelta = Int(candidateVerticalDelta.rounded())
+        let candidateDeltas = (baseDelta - 4)...(baseDelta + 4)
         let scored = candidateDeltas.compactMap { delta -> (delta: Int, score: Double)? in
             guard let score = residual(previous: previousGray, current: currentGray, verticalDelta: delta) else {
                 return nil
@@ -364,10 +359,7 @@ enum ImageOverlapAnalyzer {
 
         guard let best = scored.first else { return nil }
         let secondBest = scored.first { abs($0.delta - best.delta) >= 3 }
-        // Preserve Vision's subpixel estimate when the local search agrees with
-        // its rounded sample. Only apply the measured neighborhood correction.
-        let refinedDelta = candidateVerticalDelta
-            + Double(best.delta - baseDelta) / previousGray.verticalScale
+        let refinedDelta = Double(best.delta)
         let overlapRatio = max(0, 1 - abs(refinedDelta) / Double(previous.height))
         return Quality(
             refinedVerticalDelta: refinedDelta,
@@ -380,7 +372,9 @@ enum ImageOverlapAnalyzer {
     private static func makeGrayFrame(_ image: CGImage) -> GrayFrame? {
         guard let roi = stableRegion(of: image) else { return nil }
         let width = min(192, roi.width)
-        let height = min(256, roi.height)
+        // Keep native rows so a one-pixel correction means exactly one output
+        // pixel. Downsample columns here and subsample rows in residual().
+        let height = roi.height
         var pixels = [UInt8](repeating: 0, count: width * height)
         let colorSpace = CGColorSpaceCreateDeviceGray()
         let created = pixels.withUnsafeMutableBytes { bytes -> Bool in
@@ -406,8 +400,7 @@ enum ImageOverlapAnalyzer {
         return GrayFrame(
             width: width,
             height: height,
-            pixels: pixels,
-            verticalScale: Double(height) / Double(roi.height)
+            pixels: pixels
         )
     }
 
@@ -427,8 +420,9 @@ enum ImageOverlapAnalyzer {
         var totalDifference: UInt64 = 0
         var sampleCount: UInt64 = 0
 
-        // Skip two columns on each edge and sample every other pixel for predictable cost.
-        for row in stride(from: 0, to: overlapHeight, by: 2) {
+        // Bound work on tall Retina captures without rescaling vertical offsets.
+        let rowStep = max(1, overlapHeight / 128)
+        for row in stride(from: 0, to: overlapHeight, by: rowStep) {
             let previousRow = (previousStart + row) * previous.width
             let currentRow = (currentStart + row) * current.width
             for column in stride(from: 2, to: previous.width - 2, by: 2) {

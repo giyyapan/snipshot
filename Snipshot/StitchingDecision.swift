@@ -39,6 +39,7 @@ struct StitchMatchMeasurement: Equatable {
 enum StitchMatchRejection: String, Equatable {
     case nonFiniteMeasurement = "non_finite"
     case frameGeometryChanged = "frame_geometry_changed"
+    case regionTooSmall = "region_too_small"
     case horizontalMovement = "horizontal_movement"
     case insufficientOverlap = "insufficient_overlap"
     case highResidual = "high_residual"
@@ -81,15 +82,25 @@ struct StitchMatchValidator {
         guard measurement.residual <= policy.maximumResidual else {
             return .rejected(.highResidual)
         }
-        if let secondBest = measurement.secondBestResidual,
-           secondBest - measurement.residual < policy.minimumUniquenessGap {
-            return .rejected(.ambiguousMatch)
+        if let secondBest = measurement.secondBestResidual {
+            // A sparse list can have a near-perfect match but very small errors
+            // even at the wrong offsets. Require a 4:1 win AND a nontrivial gap
+            // to relax the usual absolute threshold; flat frames still fail.
+            let gap = secondBest - measurement.residual
+            let clearRelativeMatch = measurement.residual <= secondBest * 0.25
+                && gap >= policy.minimumUniquenessGap * 0.25
+            if gap < policy.minimumUniquenessGap && !clearRelativeMatch {
+                return .rejected(.ambiguousMatch)
+            }
         }
 
         // Vision offsets can be fractional on Retina displays. All state and crop
         // boundaries use one consistently rounded backing-pixel value.
         let pixelDelta = Int(measurement.verticalDelta.rounded())
-        guard abs(pixelDelta) > policy.minimumVerticalOffset else {
+        // With native rows an exact, unique overlap is evidence even for the
+        // last 1–2 pixels of a gesture. Direction lock still filters jitter.
+        let exactMatch = measurement.residual == 0 && measurement.secondBestResidual != nil
+        guard pixelDelta != 0, exactMatch || abs(pixelDelta) > policy.minimumVerticalOffset else {
             return .ignoredSmallMovement
         }
         return .accepted(pixelDelta: pixelDelta)

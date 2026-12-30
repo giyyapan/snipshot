@@ -20,6 +20,7 @@ swiftc \
     -sdk "$(xcrun --show-sdk-path)" \
     -framework Cocoa \
     -framework Vision \
+    "$PROJECT_DIR/Snipshot/SelectionGeometry.swift" \
     "$PROJECT_DIR/Snipshot/StitchingDecision.swift" \
     "$PROJECT_DIR/Snipshot/StitchingManager.swift" \
     "$PROJECT_DIR/Tests/StitchingCompileSupport.swift" \

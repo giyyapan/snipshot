@@ -12,6 +12,29 @@ struct SelectionCropPlan: Equatable {
     let annotationOrigin: NSPoint
 }
 
+/// CGWindowListCreateImage rounds its input in points, even at best resolution.
+/// Capture enclosing whole points and use the overlay's pixel mapping to remove
+/// only the padding. A half-point edge on Retina is a real row or column.
+struct ScrollCaptureRegion {
+    let selection: NSRect
+
+    func captureBounds(primaryHeight: CGFloat) -> CGRect {
+        let bounds = selection.integral
+        return CGRect(x: bounds.minX, y: primaryHeight - bounds.maxY,
+                      width: bounds.width, height: bounds.height)
+    }
+
+    func crop(_ image: CGImage) -> CGImage? {
+        let bounds = selection.integral
+        if bounds == selection { return image }
+        guard let plan = SelectionGeometry.cropPlan(
+            selectionRect: selection, viewBounds: bounds,
+            pixelWidth: image.width, pixelHeight: image.height
+        ) else { return nil }
+        return image.cropping(to: plan.pixelRect)
+    }
+}
+
 enum SelectionGeometry {
     static func clampPoint(_ point: NSPoint, to bounds: NSRect) -> NSPoint {
         NSPoint(

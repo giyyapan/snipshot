@@ -19,7 +19,7 @@ class ScrollCaptureController {
     // MARK: - Configuration
 
     /// Interval between frame captures (seconds).
-    private let captureInterval: TimeInterval = 0.25
+    private let captureInterval: TimeInterval = 0.125
 
     // MARK: - State
 
@@ -75,11 +75,9 @@ class ScrollCaptureController {
         setupHintWindow()
 
         stitcher.onUpdate = { [weak self] image in
-            self?.updatePreview(with: image)
-        }
-
-        stitcher.onDirectionLocked = { [weak self] direction in
-            self?.updateHintForDirection(direction)
+            guard let self else { return }
+            self.updatePreview(with: image)
+            self.updateHintForDirection(self.stitcher.lockedDirection)
         }
 
         stitcher.onFrameRejected = { [weak self] reason in
@@ -91,12 +89,9 @@ class ScrollCaptureController {
             stitcher.addFrame(firstFrame)
         }
 
-        // Delay the start of periodic capture to ensure the overlay is fully dismissed
-        // and the screen shows the actual app content.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self = self, self.isCapturing, !self.isFinishing else { return }
-            self.resumeCaptureTimer()
-        }
+        // The overlay was ordered out before start(). The timer's first interval
+        // lets it disappear without losing the beginning of a trackpad gesture.
+        resumeCaptureTimer()
     }
 
     /// Stop the capture session and clean up all windows.
@@ -124,26 +119,15 @@ class ScrollCaptureController {
 
     /// Capture the screen region defined by `captureRect`.
     private func captureFrame() {
-        // Convert from NS screen coordinates to CG coordinates (top-left origin)
         let mainHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-        let cgRect = CGRect(
-            x: captureRect.origin.x,
-            y: mainHeight - captureRect.origin.y - captureRect.height,
-            width: captureRect.width,
-            height: captureRect.height
-        )
-
-        // Capture the screen region (our overlay windows have level > .statusBar
-        // so they appear above normal content, but CGWindowListCreateImage captures
-        // all on-screen windows including ours — the border window is transparent
-        // and the preview/action panel are positioned outside the capture rect)
-        guard let cgImage = CGWindowListCreateImage(
-            cgRect,
+        let region = ScrollCaptureRegion(selection: captureRect)
+        guard let sample = CGWindowListCreateImage(
+            region.captureBounds(primaryHeight: mainHeight),
             .optionOnScreenOnly,
             kCGNullWindowID,
             [.bestResolution]
-        ) else {
-            logMessage("[ScrollCapture] CGWindowListCreateImage failed.")
+        ), let cgImage = region.crop(sample) else {
+            logMessage("[ScrollCapture] Failed to capture or crop the selected region.")
             return
         }
 
@@ -411,7 +395,7 @@ class ScrollCaptureController {
     }
 
     private func setHintText(_ text: String) {
-        guard let hintLabel, let hintWindow else { return }
+        guard let hintLabel, let hintWindow, hintLabel.stringValue != text else { return }
         hintLabel.stringValue = text
 
         // Resize window to fit new text
@@ -439,8 +423,12 @@ class ScrollCaptureController {
 
     private func updateHintForRejectedFrame(_ reason: StitchMatchRejection) {
         switch reason {
-        case .frameGeometryChanged, .horizontalMovement:
+        case .frameGeometryChanged:
             setHintText("Capture geometry changed — restart recommended")
+        case .regionTooSmall:
+            setHintText("Select a larger area for scrolling capture")
+        case .horizontalMovement:
+            setHintText("Horizontal shift detected — scroll vertically")
         case .insufficientOverlap:
             setHintText("Low overlap — scroll more slowly")
         default:

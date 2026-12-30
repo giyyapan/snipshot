@@ -38,11 +38,35 @@ private enum StitchingDecisionTests {
             )
         }
 
-        try test("small movement is ignored") {
+        try test("sparse lists need strong relative evidence and a minimum signal") {
+            let validator = StitchMatchValidator()
+            try expect(
+                validator.validate(measurement(verticalDelta: 40, residual: 0.0005, secondBest: 0.005)) == .accepted(pixelDelta: 40),
+                "a clear match on a sparse list was rejected"
+            )
+            try expect(
+                validator.validate(measurement(verticalDelta: 40, residual: 0, secondBest: 0.0001)) == .rejected(.ambiguousMatch),
+                "a nearly blank frame was accepted"
+            )
+            try expect(
+                validator.validate(measurement(verticalDelta: 40, residual: 0.004, secondBest: 0.007)) == .rejected(.ambiguousMatch),
+                "a weak match to another list row was accepted"
+            )
+        }
+
+        try test("only exact, nonzero tiny movements are counted") {
             let validator = StitchMatchValidator()
             try expect(
                 validator.validate(measurement(verticalDelta: 2.4)) == .ignoredSmallMovement,
                 "small movement should not change position"
+            )
+            try expect(
+                validator.validate(measurement(verticalDelta: 0, residual: 0)) == .ignoredSmallMovement,
+                "an unchanged frame should never add content"
+            )
+            try expect(
+                validator.validate(measurement(verticalDelta: -1, residual: 0)) == .accepted(pixelDelta: -1),
+                "an exact 1px scroll should be counted"
             )
         }
 
