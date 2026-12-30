@@ -2,7 +2,7 @@ import Cocoa
 import Carbon.HIToolbox
 import ServiceManagement
 
-let kSnipshotVersion = "0.10.3"
+let kSnipshotVersion = "0.10.4"
 
 // MARK: - Hotkey Configuration
 
