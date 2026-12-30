@@ -11,6 +11,7 @@ swiftc \
     -sdk "$(xcrun --show-sdk-path)" \
     -framework Cocoa \
     -framework Accelerate \
+    "$PROJECT_DIR/Snipshot/PrivacyMosaic.swift" \
     "$PROJECT_DIR/Snipshot/Annotation.swift" \
     "$PROJECT_DIR/Snipshot/SafeFont.swift" \
     "$PROJECT_DIR/Snipshot/UIComponents.swift" \

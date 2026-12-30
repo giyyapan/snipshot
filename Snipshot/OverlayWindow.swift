@@ -351,11 +351,18 @@ class OverlayView: NSView {
         let baseImage = NSImage(cgImage: croppedCG, size: plan.pointRect.size)
 
         if !annoState.elements.isEmpty {
-            return AnnotationRenderer.renderAnnotationsOntoImage(
+            let rendered = AnnotationRenderer.renderAnnotationsOntoImage(
                 baseImage: baseImage,
                 annotations: annoState.elements,
                 annotationOrigin: plan.annotationOrigin
             )
+            // The renderer returns its input if no compositing context could be
+            // allocated. Do not copy, save or pin the unredacted original.
+            if rendered === baseImage && annoState.elements.contains(where: { $0.tool == .mosaic }) {
+                logMessage("[Mosaic] Export stopped: could not render the marked areas.")
+                return nil
+            }
+            return rendered
         }
 
         return baseImage
@@ -1005,9 +1012,17 @@ class OverlayView: NSView {
             if let context = NSGraphicsContext.current {
                 context.cgContext.saveGState()
                 context.cgContext.clip(to: selectionRect)
+                var mosaicExcludedRects = annoState.elements
+                    .filter { $0.tool == .mosaic }
+                    .map(\.normalizedRect)
+                if let current = currentAnnotationElement, current.tool == .mosaic {
+                    mosaicExcludedRects.append(current.normalizedRect)
+                }
                 let mosaicSource = AnnotationMosaicSource(
                     image: screenshot,
-                    selectionOriginInImage: selectionRect.origin
+                    selectionOriginInImage: selectionRect.origin,
+                    selectionBoundsInImage: selectionRect,
+                    excludedLocalRects: mosaicExcludedRects
                 )
 
                 // Draw mosaic elements first (bottom layer) so they only pixelate the original image

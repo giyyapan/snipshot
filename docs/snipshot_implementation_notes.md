@@ -93,6 +93,17 @@ Snipshot 0.10.0 crashed twice (2026-10-14 and 2026-10-15, macOS 26.5.2, both in 
 - **Exemption**: Assigning to a control's `NSFont?` `.font` property (e.g. `label.font = .systemFont(...)` in the settings and onboarding windows) is safe, because the control falls back to its default font when it gets nil.
 - **Tests**: `Tests/run_safe_font_tests.sh` builds the tests with both `-Onone` and `-O` and checks that a nil coming back through a nonnull signature is detected.
 
+### 4.2. Privacy Mosaic & Blur (`PrivacyMosaicRenderer`)
+
+Traditional pixelation and blur retain some of the colors and shapes of the underlying text. Snipshot instead generates an opaque replacement for the marked area. Both `Mosaic` and `Blur` use `Snipshot/PrivacyMosaic.swift`.
+
+- **Exterior sampling**: The renderer decodes four narrow strips outside the target rectangle, clipped to the selection. Before using a sample it excludes pixels inside any other marked rectangle, including the one currently being drawn.
+- **Boundary Interpolation & Full-Cover Fallback**: Exterior strips are summarized into 64-bin smoothed 1D edge profiles and local color palettes, interpolated across the box via inverse-distance harmonic weights (`1 / (d + eps)^2`). When zero exterior pixels exist (e.g. 100% full-image coverage), it falls back to a neutral gray base without reading interior pixels.
+- **Per-Element CSPRNG Seed**: Each `AnnotationElement` mints a random 64-bit `mosaicSeed` (preserved across `copy()` for undo/redo and preview/export consistency; refreshed on `duplicateSelected()`).
+- **Mosaic Mode**: Renders DPI-consistent synthetic tiles (`tilePoints = max(4.0, strength * 0.55)`) keyed by SplitMix64 hashes of `(seed, tx, ty)`, blending the boundary base with locally scattered exterior palette samples and hue-preserving tonal shifts. Drawn with `interpolationQuality = .none` and `setShouldAntialias(false)`.
+- **Blur Mode**: Synthesizes a bounded working buffer (max 256 px) using wavelength-scaled 2-octave smoothstep value noise over the exterior boundary field, runs a 3-pass `vImageBoxConvolve_ARGB8888` (`kvImageEdgeExtend`), and adds a delicate seed-driven frosted-glass sheen tapered toward the perimeter on low-variance backgrounds. Always 100% opaque (`CGImageAlphaInfo.noneSkipLast`) with `setShouldAntialias(false)` so fractional coordinates never alpha-blend underlying hidden pixels along box borders.
+- **Verification and limits**: `Tests/run_annotation_tests.sh` compares exports with a fixed seed and different content inside the marked areas. It checks multiple strengths, fractional bounds, overlapping boxes, edge-touching boxes, full-image coverage, and multi-monitor crops. Box dimensions and visible context can still give away information, so cover the full text with some margin.
+
 ## 5. References
 
 [1] Apple Developer Documentation. "ImageAnalysisOverlayView". https://developer.apple.com/documentation/visionkit/imageanalysisoverlayview

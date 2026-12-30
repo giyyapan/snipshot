@@ -33,6 +33,11 @@ private enum AnnotationTests {
         try test("overlay and export share rendering without exporting selection UI", testOverlayAndExportRendering)
         try test("Mosaic preview and export sample the same frozen selection pixels", testMosaicFrozenSourceAlignment)
         try test("Gaussian Blur renders a smooth protected region", testGaussianBlurRendering)
+        try test("Privacy Mosaic and Blur leak zero interior pixels across strengths and fractional bounds", testPrivacyMosaicZeroInteriorLeakage)
+        try test("Privacy Mosaic and Blur cover the box even without a source", testPrivacyMosaicMissingSource)
+        try test("overlapping Privacy Mosaic and Blur boxes never leak each other's interior pixels", testPrivacyMosaicOverlappingBoxesNoCrossLeakage)
+        try test("Privacy Mosaic handles selection edges, full-image coverage, and overshooting crops", testPrivacyMosaicEdgeFullCoverAndOvershoot)
+        try test("Privacy Mosaic preserves vertical orientation, visible texture on white, and seed lifecycle", testPrivacyMosaicOrientationTextureAndSeedLifecycle)
         try test("filled shape overlay preview matches final export", testFilledOverlayAndExportRendering)
         try test("vector glow clips safely at screenshot edges", testGlowAtScreenshotEdges)
         try test("text typography supports English, Chinese, and mixed content", testTextTypographyAndFallback)
@@ -674,25 +679,33 @@ private enum AnnotationTests {
             baseImage: baseImage,
             annotations: [mosaic]
         )
-        let localSample = NSPoint(x: 24, y: 18)
+        // `color(in:at:)` indexes NSBitmapImageRep with top-down Y, while selectionRect
+        // and annotation points use AppKit bottom-up Y.
+        let localAppKit = NSPoint(x: 24, y: 18)
+        let exportSample = NSPoint(
+            x: localAppKit.x,
+            y: selectionRect.height - localAppKit.y
+        )
         let overlaySample = NSPoint(
-            x: selectionRect.origin.x + localSample.x,
-            y: selectionRect.origin.y + localSample.y
+            x: selectionRect.origin.x + localAppKit.x,
+            y: screenshotSize.height - (selectionRect.origin.y + localAppKit.y)
         )
         let previewColor = try color(in: overlay, at: overlaySample)
-        let exportColor = try color(in: exported, at: localSample)
-        let expectedColor = try color(in: baseImage, at: localSample)
+        let exportColor = try color(in: exported, at: exportSample)
+        let expectedColor = try color(in: baseImage, at: exportSample)
 
         try expect(
-            colorsMatch(previewColor, expectedColor, tolerance: 0.03),
+            colorsMatch(previewColor, expectedColor, tolerance: 0.16) &&
+                previewColor.blueComponent > previewColor.redComponent * 2.5,
             "Mosaic preview sampled outside the frozen selection: \(previewColor)"
         )
         try expect(
-            colorsMatch(exportColor, expectedColor, tolerance: 0.03),
+            colorsMatch(exportColor, expectedColor, tolerance: 0.16) &&
+                exportColor.blueComponent > exportColor.redComponent * 2.5,
             "Mosaic export sampled screen-local pixels instead of the frozen selection: \(exportColor)"
         )
         try expect(
-            colorsMatch(previewColor, exportColor, tolerance: 0.03),
+            colorsMatch(previewColor, exportColor, tolerance: 0.01),
             "Mosaic preview and export used different frozen pixels"
         )
     }
@@ -727,6 +740,370 @@ private enum AnnotationTests {
         try expect(transitionLeft > 0.15 && transitionLeft < 0.65, "Blur did not soften the dark side: \(transitionLeft)")
         try expect(transitionRight > 0.35 && transitionRight < 0.85, "Blur did not soften the light side: \(transitionRight)")
         try expect(transitionRight > transitionLeft, "Blur transition is not directionally smooth")
+    }
+
+    private static func testPrivacyMosaicMissingSource() throws {
+        let size = NSSize(width: 60, height: 40)
+        let reference = makeBitmapImage(pointSize: size, scale: 2) { size in
+            NSColor.magenta.setFill()
+            NSRect(origin: .zero, size: size).fill()
+        }
+        let original = try color(in: reference, at: NSPoint(x: 4, y: 4))
+        for effect in MosaicEffect.allCases {
+            let box = element(.mosaic, from: NSPoint(x: 10, y: 10), to: NSPoint(x: 50, y: 30), strokeWidth: 5)
+            box.mosaicEffect = effect
+            let image = makeBitmapImage(pointSize: size, scale: 2) { size in
+                NSColor.magenta.setFill()
+                NSRect(origin: .zero, size: size).fill()
+                if let context = NSGraphicsContext.current {
+                    AnnotationRenderer.draw(element: box, in: context, selectionOrigin: .zero, isSelected: false)
+                }
+            }
+            let inside = try color(in: image, at: NSPoint(x: 30, y: 20))
+            let outside = try color(in: image, at: NSPoint(x: 4, y: 4))
+            try expect(inside.alphaComponent == 1 && inside.saturationComponent < 0.05, "missing opaque cover")
+            try expect(!colorsMatch(inside, original, tolerance: 0.1), "fallback left source visible")
+            try expect(colorsMatch(outside, original, tolerance: 0.001), "fallback covered pixels outside the box")
+        }
+    }
+
+    private static func testPrivacyMosaicZeroInteriorLeakage() throws {
+        let size = NSSize(width: 140, height: 90)
+        let cleanWhite = makeBitmapImage(pointSize: size, scale: 2.0) { s in
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        let secretWhite = makeBitmapImage(pointSize: size, scale: 2.0) { s in
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+            // Fill the covered interior with high-contrast text and neon shapes.
+            let secretRect = NSRect(x: 24, y: 24, width: 90, height: 40)
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: secretRect).addClip()
+            NSColor.magenta.setFill()
+            NSBezierPath(rect: secretRect).fill()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: SafeFont.system(ofSize: 12, weight: .bold),
+                .foregroundColor: NSColor.black
+            ]
+            ("SECRET 9876" as NSString).draw(at: NSPoint(x: 26, y: 36), withAttributes: attrs)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        let rectPairs: [(NSPoint, NSPoint)] = [
+            (NSPoint(x: 22, y: 22), NSPoint(x: 118, y: 68)),
+            (NSPoint(x: 21.6, y: 21.6), NSPoint(x: 118.4, y: 68.4))
+        ]
+
+        for effect in MosaicEffect.allCases {
+            for strength in [CGFloat(1), 5, 12, 20] {
+                for (start, end) in rectPairs {
+                    let box = AnnotationElement(
+                        tool: .mosaic,
+                        color: .black,
+                        strokeWidth: strength,
+                        startPoint: start,
+                        endPoint: end,
+                        mosaicEffect: effect,
+                        mosaicSeed: 0x0123_4567_89AB_CDEF
+                    )
+                    let outClean = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: cleanWhite, annotations: [box])
+                    let outSecret = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: secretWhite, annotations: [box])
+                    let diff = try countDifferingPixels(outClean, outSecret)
+                    try expect(
+                        diff == 0,
+                        "Privacy \(effect.rawValue) leaked interior pixels at strength \(Int(strength)) (\(start)..\(end)): \(diff) differing pixels"
+                    )
+                }
+            }
+        }
+    }
+
+    private static func testPrivacyMosaicOverlappingBoxesNoCrossLeakage() throws {
+        let size = NSSize(width: 180, height: 90)
+        let baseClean = makeBitmapImage(pointSize: size, scale: 2.0) { s in
+            NSColor(calibratedRed: 0.94, green: 0.96, blue: 0.98, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        let baseSecrets = makeBitmapImage(pointSize: size, scale: 2.0) { s in
+            NSColor(calibratedRed: 0.94, green: 0.96, blue: 0.98, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+            // Secret 1 strictly inside box A; Secret 2 strictly inside box B (including overlap zone).
+            NSColor.red.setFill()
+            NSBezierPath(rect: NSRect(x: 24, y: 24, width: 64, height: 42)).fill()
+            NSColor.green.setFill()
+            NSBezierPath(rect: NSRect(x: 88, y: 24, width: 68, height: 42)).fill()
+        }
+
+        for effect in MosaicEffect.allCases {
+            // Overlapping boxes (A: 20..100, B: 80..160)
+            let boxA = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 20, y: 20),
+                endPoint: NSPoint(x: 100, y: 70),
+                mosaicEffect: effect,
+                mosaicSeed: 0xAAAA_1111_2222_3333
+            )
+            let boxB = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 80, y: 20),
+                endPoint: NSPoint(x: 160, y: 70),
+                mosaicEffect: effect,
+                mosaicSeed: 0xBBBB_4444_5555_6666
+            )
+            let outClean = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: baseClean, annotations: [boxA, boxB])
+            let outSecrets = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: baseSecrets, annotations: [boxA, boxB])
+            let overlapDiff = try countDifferingPixels(outClean, outSecrets)
+            try expect(
+                overlapDiff == 0,
+                "Overlapping \(effect.rawValue) boxes cross-leaked hidden pixels: \(overlapDiff) differing pixels"
+            )
+
+            // Edge-touching boxes (C: 20..90, D: 90..160)
+            let boxC = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 20, y: 20),
+                endPoint: NSPoint(x: 90, y: 70),
+                mosaicEffect: effect,
+                mosaicSeed: 0xCCCC_7777_8888_9999
+            )
+            let boxD = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 90, y: 20),
+                endPoint: NSPoint(x: 160, y: 70),
+                mosaicEffect: effect,
+                mosaicSeed: 0xDDDD_0000_1111_2222
+            )
+            let touchClean = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: baseClean, annotations: [boxC, boxD])
+            let touchSecrets = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: baseSecrets, annotations: [boxC, boxD])
+            let touchDiff = try countDifferingPixels(touchClean, touchSecrets)
+            try expect(
+                touchDiff == 0,
+                "Adjacent \(effect.rawValue) boxes cross-leaked hidden pixels: \(touchDiff) differing pixels"
+            )
+        }
+    }
+
+    private static func testPrivacyMosaicEdgeFullCoverAndOvershoot() throws {
+        // 1. Edge-touching box: overlay preview must ignore contrasting red pixels outside selectionRect
+        //    so preview and cropped export match bit-for-bit.
+        let screenshotSize = NSSize(width: 120, height: 100)
+        let selectionRect = NSRect(x: 30, y: 20, width: 60, height: 50)
+        let screenshot = makeBitmapImage(pointSize: screenshotSize, scale: 1.0) { s in
+            NSColor(calibratedRed: 0.9, green: 0.1, blue: 0.1, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+            NSColor(calibratedRed: 0.1, green: 0.35, blue: 0.85, alpha: 1).setFill()
+            NSBezierPath(rect: selectionRect).fill()
+        }
+        let croppedBase = makeBitmapImage(pointSize: selectionRect.size, scale: 1.0) { s in
+            NSColor(calibratedRed: 0.1, green: 0.35, blue: 0.85, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        let edgeBox = AnnotationElement(
+            tool: .mosaic,
+            color: .black,
+            strokeWidth: 12,
+            startPoint: NSPoint(x: 0, y: 0),
+            endPoint: NSPoint(x: 30, y: 25),
+            mosaicEffect: .blur,
+            mosaicSeed: 0x1357_2468_ABCD_EF01
+        )
+        let overlay = makeBitmapImage(pointSize: screenshotSize, scale: 1.0) { _ in
+            if let ctx = NSGraphicsContext.current {
+                AnnotationRenderer.draw(
+                    element: edgeBox,
+                    in: ctx,
+                    selectionOrigin: selectionRect.origin,
+                    isSelected: false,
+                    mosaicSource: AnnotationMosaicSource(
+                        image: screenshot,
+                        selectionOriginInImage: selectionRect.origin,
+                        selectionBoundsInImage: selectionRect,
+                        excludedLocalRects: [edgeBox.normalizedRect]
+                    ),
+                    selectionSize: selectionRect.size
+                )
+            }
+        }
+        let exported = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: croppedBase, annotations: [edgeBox])
+        // Sample both center and 2px from the bottom-left selection edge (AppKit bottom-up -> top-down Y).
+        for localPt in [NSPoint(x: 12, y: 12), NSPoint(x: 2, y: 2)] {
+            let previewPt = NSPoint(
+                x: selectionRect.origin.x + localPt.x,
+                y: screenshotSize.height - (selectionRect.origin.y + localPt.y)
+            )
+            let exportPt = NSPoint(
+                x: localPt.x,
+                y: selectionRect.height - localPt.y
+            )
+            let previewCol = try color(in: overlay, at: previewPt)
+            let exportCol = try color(in: exported, at: exportPt)
+            try expect(
+                colorsMatch(previewCol, exportCol, tolerance: 0.01),
+                "Edge-touching preview diverged from export at \(localPt): preview=\(previewCol) export=\(exportCol)"
+            )
+            try expect(
+                previewCol.blueComponent > previewCol.redComponent * 2.0,
+                "Edge-touching blur was contaminated by red pixels outside selection at \(localPt): \(previewCol)"
+            )
+        }
+
+        // 2. Full-image coverage (zero exterior pixels) must still leak 0 interior pixels.
+        let fullBlack = makeBitmapImage(pointSize: NSSize(width: 60, height: 40), scale: 1.0) { s in
+            NSColor.black.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        let fullYellow = makeBitmapImage(pointSize: NSSize(width: 60, height: 40), scale: 1.0) { s in
+            NSColor.yellow.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        for effect in MosaicEffect.allCases {
+            let fullBox = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: .zero,
+                endPoint: NSPoint(x: 60, y: 40),
+                mosaicEffect: effect,
+                mosaicSeed: 0x9988_7766_5544_3322
+            )
+            let outBlack = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: fullBlack, annotations: [fullBox])
+            let outYellow = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: fullYellow, annotations: [fullBox])
+            let diff = try countDifferingPixels(outBlack, outYellow)
+            try expect(diff == 0, "Full-image \(effect.rawValue) fell back to reading interior pixels: \(diff)")
+        }
+
+        // 3. Overshooting multi-monitor export with negative annotationOrigin (-60, 0):
+        //    a mosaic box at selection-local x=200..260 maps to baseImage x=140..200 and
+        //    must render cleanly without clipping or leaking hidden interior pixels.
+        let overshootClean = makeBitmapImage(pointSize: NSSize(width: 240, height: 120), scale: 1.0) { s in
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        let overshootSecret = makeBitmapImage(pointSize: NSSize(width: 240, height: 120), scale: 1.0) { s in
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+            NSColor.systemRed.setFill()
+            NSBezierPath(rect: NSRect(x: 144, y: 34, width: 52, height: 52)).fill()
+        }
+        let overshootBox = AnnotationElement(
+            tool: .mosaic,
+            color: .black,
+            strokeWidth: 16,
+            startPoint: NSPoint(x: 200, y: 30),
+            endPoint: NSPoint(x: 260, y: 90),
+            mosaicEffect: .mosaic,
+            mosaicSeed: 0xFACE_B00C_1234_5678
+        )
+        let outOverClean = AnnotationRenderer.renderAnnotationsOntoImage(
+            baseImage: overshootClean,
+            annotations: [overshootBox],
+            annotationOrigin: NSPoint(x: -60, y: 0)
+        )
+        let outOverSecret = AnnotationRenderer.renderAnnotationsOntoImage(
+            baseImage: overshootSecret,
+            annotations: [overshootBox],
+            annotationOrigin: NSPoint(x: -60, y: 0)
+        )
+        let overDiff = try countDifferingPixels(outOverClean, outOverSecret)
+        try expect(overDiff == 0, "Overshooting multi-monitor mosaic missed or leaked pixels: \(overDiff)")
+    }
+
+    private static func testPrivacyMosaicOrientationTextureAndSeedLifecycle() throws {
+        // 1. Vertical orientation check: top half red, bottom half blue (AppKit bottom-left).
+        let size = NSSize(width: 100, height: 100)
+        let splitVertical = makeBitmapImage(pointSize: size, scale: 1.0) { _ in
+            NSColor(calibratedRed: 0.08, green: 0.20, blue: 0.90, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 100, height: 50)).fill()
+            NSColor(calibratedRed: 0.90, green: 0.12, blue: 0.12, alpha: 1).setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 50, width: 100, height: 50)).fill()
+        }
+        for effect in MosaicEffect.allCases {
+            let box = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 20, y: 20),
+                endPoint: NSPoint(x: 80, y: 80),
+                mosaicEffect: effect,
+                mosaicSeed: 0x2222_3333_4444_5555
+            )
+            let rendered = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: splitVertical, annotations: [box])
+            // Note: color(in:at:) uses CG bitmap top-left y (y=25 is near top -> red, y=75 is near bottom -> blue).
+            let topSample = try color(in: rendered, at: NSPoint(x: 50, y: 28))
+            let bottomSample = try color(in: rendered, at: NSPoint(x: 50, y: 72))
+            try expect(
+                topSample.redComponent > topSample.blueComponent * 2.0,
+                "Vertical orientation inverted at top for \(effect.rawValue): \(topSample)"
+            )
+            try expect(
+                bottomSample.blueComponent > bottomSample.redComponent * 2.0,
+                "Vertical orientation inverted at bottom for \(effect.rawValue): \(bottomSample)"
+            )
+        }
+
+        // 2. Uniform white background should still render visible texture (not blank pure white).
+        let whiteImg = makeBitmapImage(pointSize: NSSize(width: 120, height: 60), scale: 1.0) { s in
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(origin: .zero, size: s)).fill()
+        }
+        for effect in MosaicEffect.allCases {
+            let box = AnnotationElement(
+                tool: .mosaic,
+                color: .black,
+                strokeWidth: 16,
+                startPoint: NSPoint(x: 15, y: 15),
+                endPoint: NSPoint(x: 105, y: 45),
+                mosaicEffect: effect,
+                mosaicSeed: 0x7777_8888_9999_AAAA
+            )
+            let rendered = AnnotationRenderer.renderAnnotationsOntoImage(baseImage: whiteImg, annotations: [box])
+            var minLum: CGFloat = 1.0
+            var maxLum: CGFloat = 0.0
+            for x in stride(from: 20, through: 100, by: 5) {
+                let c = try color(in: rendered, at: NSPoint(x: CGFloat(x), y: 30))
+                let lum = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+                minLum = min(minLum, lum)
+                maxLum = max(maxLum, lum)
+            }
+            try expect(
+                minLum < 0.96,
+                "\(effect.rawValue) on uniform white produced an invisible flat fill (minLum=\(minLum))"
+            )
+            try expect(
+                (maxLum - minLum) > 0.01,
+                "\(effect.rawValue) on uniform white lacked tonal variation (span=\(maxLum - minLum))"
+            )
+        }
+
+        // 3. Seed lifecycle: copy() preserves seed for undo/redo; duplicateSelected() mints a new seed.
+        let suiteName = "AnnotationTests.mosaicSeed.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw AnnotationTestFailure(message: "could not create isolated defaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let state = AnnotationState(userDefaults: defaults)
+        let orig = state.makeElement(
+            tool: .mosaic,
+            color: .black,
+            strokeWidth: 20,
+            startPoint: NSPoint(x: 10, y: 10),
+            endPoint: NSPoint(x: 60, y: 40)
+        )
+        try expect(orig.copy().mosaicSeed == orig.mosaicSeed, "copy() changed mosaicSeed")
+        state.elements = [orig]
+        state.selectedElementId = orig.id
+        state.duplicateSelected()
+        try expect(state.elements.count == 2, "duplicateSelected() did not append element")
+        try expect(state.elements[1].mosaicSeed != orig.mosaicSeed, "duplicateSelected() reused the same mosaicSeed")
     }
 
     private static func testFilledOverlayAndExportRendering() throws {
@@ -1090,6 +1467,68 @@ private enum AnnotationTests {
         NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
         image.unlockFocus()
         return image
+    }
+
+    private static func makeBitmapImage(
+        pointSize: NSSize,
+        scale: CGFloat,
+        draw: (NSSize) -> Void
+    ) -> NSImage {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: max(1, Int((pointSize.width * scale).rounded())),
+            pixelsHigh: max(1, Int((pointSize.height * scale).rounded())),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        rep.size = pointSize
+        let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        draw(pointSize)
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: pointSize)
+        img.addRepresentation(rep)
+        return img
+    }
+
+    private static func countDifferingPixels(_ lhs: NSImage, _ rhs: NSImage) throws -> Int {
+        guard let cgA = lhs.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let cgB = rhs.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              cgA.width == cgB.width,
+              cgA.height == cgB.height else {
+            throw AnnotationTestFailure(message: "images have mismatched dimensions for pixel diff")
+        }
+        let w = cgA.width
+        let h = cgA.height
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            .union(.byteOrder32Big).rawValue
+        var bufA = [UInt8](repeating: 0, count: w * h * 4)
+        var bufB = [UInt8](repeating: 0, count: w * h * 4)
+        bufA.withUnsafeMutableBytes { p in
+            if let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info) {
+                ctx.draw(cgA, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+        bufB.withUnsafeMutableBytes { p in
+            if let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info) {
+                ctx.draw(cgB, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+        var diff = 0
+        for i in stride(from: 0, to: bufA.count, by: 4) {
+            if bufA[i] != bufB[i] || bufA[i + 1] != bufB[i + 1] ||
+               bufA[i + 2] != bufB[i + 2] || bufA[i + 3] != bufB[i + 3] {
+                diff += 1
+            }
+        }
+        return diff
     }
 
     private static func renderExport(_ element: AnnotationElement, size: NSSize) -> NSImage {

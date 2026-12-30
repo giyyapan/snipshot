@@ -1,5 +1,4 @@
 import Cocoa
-import Accelerate
 
 enum MosaicEffect: String, CaseIterable {
     case blur
@@ -301,6 +300,10 @@ class AnnotationElement {
     /// Mosaic and Gaussian blur share one region tool, but each committed
     /// element keeps the effect that was active when it was created.
     var mosaicEffect: MosaicEffect
+    /// Per-element random seed for zero-interior-sampling mosaic/blur synthesis.
+    /// Preserved across undo/redo snapshots (`copy()`) so preview and export match
+    /// deterministically without flickering, and regenerated on `duplicateSelected()`.
+    var mosaicSeed: UInt64
 
     init(
         tool: AnnotationTool,
@@ -309,7 +312,8 @@ class AnnotationElement {
         startPoint: NSPoint,
         endPoint: NSPoint,
         isFilled: Bool = false,
-        mosaicEffect: MosaicEffect = .mosaic
+        mosaicEffect: MosaicEffect = .mosaic,
+        mosaicSeed: UInt64 = UInt64.random(in: .min ... .max)
     ) {
         self.tool = tool
         self.color = color
@@ -318,6 +322,7 @@ class AnnotationElement {
         self.endPoint = endPoint
         self.isFilled = tool.supportsShapeFill && isFilled
         self.mosaicEffect = tool == .mosaic ? mosaicEffect : .mosaic
+        self.mosaicSeed = mosaicSeed
     }
 
     func copy() -> AnnotationElement {
@@ -328,7 +333,8 @@ class AnnotationElement {
             startPoint: startPoint,
             endPoint: endPoint,
             isFilled: isFilled,
-            mosaicEffect: mosaicEffect
+            mosaicEffect: mosaicEffect,
+            mosaicSeed: mosaicSeed
         )
         c.id = id
         c.text = text
@@ -571,6 +577,27 @@ class AnnotationElement {
 struct AnnotationMosaicSource {
     let image: NSImage
     let selectionOriginInImage: NSPoint
+    /// Frozen selection bounds inside `image`'s coordinate space. Restricts exterior
+    /// ring sampling to the frozen selection so overlay preview and cropped export
+    /// see the exact same pixels, even when `selectionOriginInImage` is negative
+    /// during an overshooting multi-monitor export.
+    let selectionBoundsInImage: NSRect?
+    /// Selection-local rectangles of all active mosaic elements. Sampling strictly
+    /// outside the union prevents adjacent or overlapping mosaic boxes from leaking
+    /// each other's hidden interior pixels.
+    let excludedLocalRects: [NSRect]
+
+    init(
+        image: NSImage,
+        selectionOriginInImage: NSPoint,
+        selectionBoundsInImage: NSRect? = nil,
+        excludedLocalRects: [NSRect] = []
+    ) {
+        self.image = image
+        self.selectionOriginInImage = selectionOriginInImage
+        self.selectionBoundsInImage = selectionBoundsInImage
+        self.excludedLocalRects = excludedLocalRects
+    }
 
     func sourceRect(for selectionLocalRect: NSRect) -> NSRect {
         selectionLocalRect.offsetBy(
@@ -906,6 +933,9 @@ class AnnotationState {
         pushUndo()
         let dup = sel.copy()
         dup.id = UUID()  // new identity
+        if dup.tool == .mosaic {
+            dup.mosaicSeed = UInt64.random(in: .min ... .max)
+        }
         // Offset slightly so it's visible
         dup.startPoint.x += 15
         dup.startPoint.y -= 15
@@ -967,9 +997,14 @@ class AnnotationRenderer {
         case .marker:
             drawMarker(element: element, ctx: context.cgContext, ox: ox, oy: oy)
         case .mosaic:
-            if let mosaicSource {
-                drawMosaic(element: element, ctx: context.cgContext, ox: ox, oy: oy, source: mosaicSource)
-            }
+            drawMosaic(
+                element: element,
+                ctx: context.cgContext,
+                ox: ox,
+                oy: oy,
+                source: mosaicSource,
+                selectionSize: selectionSize
+            )
         case .highlight:
             if let selectionSize {
                 drawHighlight(
@@ -1203,193 +1238,92 @@ class AnnotationRenderer {
         ctx: CGContext,
         ox: CGFloat,
         oy: CGFloat,
-        source: AnnotationMosaicSource
+        source: AnnotationMosaicSource?,
+        selectionSize: NSSize?
     ) {
         let r = element.normalizedRect
         let destinationRect = r.offsetBy(dx: ox, dy: oy)
 
-        guard destinationRect.width > 1 && destinationRect.height > 1 else { return }
+        guard !destinationRect.isEmpty else { return }
 
-        guard let cgImage = source.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        // A failed texture must never silently leave the marked area uncovered.
+        func cover(_ rect: CGRect) {
+            ctx.saveGState()
+            ctx.setShouldAntialias(false)
+            ctx.setFillColor(gray: 0.5, alpha: 1)
+            ctx.fill(rect)
+            ctx.restoreGState()
+        }
+
+        guard let source, source.image.size.width > 0, source.image.size.height > 0,
+              let cgImage = source.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            cover(destinationRect)
+            return
+        }
 
         // Use actual CGImage pixel dimensions for scale, not NSBitmapImageRep.pixelsWide
         let scaleX = CGFloat(cgImage.width) / source.image.size.width
         let scaleY = CGFloat(cgImage.height) / source.image.size.height
-        let sourceRect = source.sourceRect(for: r)
+        let imageSize = source.image.size
 
-        let imgRect = CGRect(
-            x: sourceRect.origin.x * scaleX,
-            y: (source.image.size.height - sourceRect.origin.y - sourceRect.height) * scaleY,
-            width: sourceRect.width * scaleX,
-            height: sourceRect.height * scaleY
-        )
-
-        guard let regionCG = cgImage.cropping(to: imgRect) else { return }
-
-        switch element.mosaicEffect {
-        case .mosaic:
-            drawPixelatedRegion(
-                regionCG,
-                destinationRect: destinationRect,
-                blockSize: max(Int(element.strokeWidth), 5),
-                ctx: ctx
-            )
-        case .blur:
-            let imageScale = max(scaleX, scaleY)
-            drawBlurredRegion(
-                regionCG,
-                destinationRect: destinationRect,
-                radius: max(2, element.strokeWidth * 0.65 * imageScale),
-                ctx: ctx
+        func toCGPixelRect(_ sourceRect: NSRect) -> CGRect {
+            CGRect(
+                x: sourceRect.origin.x * scaleX,
+                y: (imageSize.height - sourceRect.origin.y - sourceRect.height) * scaleY,
+                width: sourceRect.width * scaleX,
+                height: sourceRect.height * scaleY
             )
         }
-    }
 
-    private static func drawPixelatedRegion(
-        _ regionCG: CGImage,
-        destinationRect: NSRect,
-        blockSize: Int,
-        ctx: CGContext
-    ) {
-        let regionImage = NSImage(cgImage: regionCG, size: destinationRect.size)
+        let imageBounds = NSRect(origin: .zero, size: imageSize)
+        let selectionSourceRect: NSRect
+        if let explicitBounds = source.selectionBoundsInImage {
+            selectionSourceRect = explicitBounds.intersection(imageBounds)
+        } else if let selectionSize {
+            selectionSourceRect = NSRect(origin: source.selectionOriginInImage, size: selectionSize)
+                .intersection(imageBounds)
+        } else {
+            selectionSourceRect = imageBounds
+        }
+        guard !selectionSourceRect.isNull,
+              selectionSourceRect.width > 0.5,
+              selectionSourceRect.height > 0.5 else { return }
 
-        guard let tiffData = regionImage.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData) else { return }
+        let visibleSourceRect = source.sourceRect(for: r).intersection(selectionSourceRect)
+        guard !visibleSourceRect.isNull,
+              visibleSourceRect.width > 0.5,
+              visibleSourceRect.height > 0.5 else { return }
 
-        let smallW = max(1, Int(bitmap.pixelsWide) / blockSize)
-        let smallH = max(1, Int(bitmap.pixelsHigh) / blockSize)
+        let visibleDestinationRect = visibleSourceRect.offsetBy(
+            dx: ox - source.selectionOriginInImage.x,
+            dy: oy - source.selectionOriginInImage.y
+        )
+        let selectionPixelBounds = toCGPixelRect(selectionSourceRect)
+        let coveredPixelRect = toCGPixelRect(visibleSourceRect)
+        let excludedPixelRects = source.excludedLocalRects.map { toCGPixelRect(source.sourceRect(for: $0)) }
 
-        let smallImage = NSImage(size: NSSize(width: smallW, height: smallH))
-        smallImage.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .none
-        regionImage.draw(in: NSRect(x: 0, y: 0, width: smallW, height: smallH))
-        smallImage.unlockFocus()
+        let request = PrivacyMosaicRenderer.Request(
+            sourceImage: cgImage,
+            selectionPixelBounds: selectionPixelBounds,
+            coveredPixelRect: coveredPixelRect,
+            excludedPixelRects: excludedPixelRects,
+            effect: element.mosaicEffect,
+            strength: element.strokeWidth,
+            imageScale: max(scaleX, scaleY),
+            seed: element.mosaicSeed
+        )
+        guard let outputCG = PrivacyMosaicRenderer.render(request) else {
+            cover(visibleDestinationRect)
+            return
+        }
 
         ctx.saveGState()
-        ctx.interpolationQuality = .none
-        smallImage.draw(in: destinationRect, from: NSRect(origin: .zero, size: smallImage.size), operation: .sourceOver, fraction: 1.0)
+        // Disable edge anti-aliasing so fractional rect coordinates never alpha-blend
+        // underlying hidden pixels along the boundary of the redaction box.
+        ctx.setShouldAntialias(false)
+        ctx.interpolationQuality = element.mosaicEffect == .mosaic ? .none : .high
+        ctx.draw(outputCG, in: visibleDestinationRect)
         ctx.restoreGState()
-    }
-
-    private static func drawBlurredRegion(
-        _ regionCG: CGImage,
-        destinationRect: NSRect,
-        radius: CGFloat,
-        ctx: CGContext
-    ) {
-        guard let outputCG = gaussianBlurredImage(regionCG, radius: radius) else { return }
-        let outputImage = NSImage(cgImage: outputCG, size: destinationRect.size)
-        ctx.saveGState()
-        ctx.interpolationQuality = .high
-        outputImage.draw(
-            in: destinationRect,
-            from: NSRect(origin: .zero, size: outputImage.size),
-            operation: .sourceOver,
-            fraction: 1
-        )
-        ctx.restoreGState()
-    }
-
-    /// Three edge-extended box passes are the standard fast approximation of
-    /// a Gaussian kernel. vImage keeps this responsive while dragging large
-    /// regions and, unlike Core Image, also works in bitmap test contexts.
-    private static func gaussianBlurredImage(_ image: CGImage, radius: CGFloat) -> CGImage? {
-        let width = image.width
-        let height = image.height
-        let rowBytes = width * 4
-        let byteCount = rowBytes * height
-        guard width > 0, height > 0 else { return nil }
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-            .union(.byteOrder32Big)
-        var source = [UInt8](repeating: 0, count: byteCount)
-        let drewSource = source.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(
-                data: bytes.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: rowBytes,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo.rawValue
-            ) else { return false }
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drewSource else { return nil }
-
-        var passOne = [UInt8](repeating: 0, count: byteCount)
-        var passTwo = [UInt8](repeating: 0, count: byteCount)
-        var output = [UInt8](repeating: 0, count: byteCount)
-        let kernelRadius = max(1, Int(radius.rounded()))
-        let kernelSize = UInt32(kernelRadius * 2 + 1)
-        let flags = vImage_Flags(kvImageEdgeExtend)
-        var error = kvImageNoError
-
-        source.withUnsafeMutableBytes { sourceBytes in
-            passOne.withUnsafeMutableBytes { firstBytes in
-                passTwo.withUnsafeMutableBytes { secondBytes in
-                    output.withUnsafeMutableBytes { outputBytes in
-                        var sourceBuffer = vImage_Buffer(
-                            data: sourceBytes.baseAddress!,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: rowBytes
-                        )
-                        var firstBuffer = vImage_Buffer(
-                            data: firstBytes.baseAddress!,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: rowBytes
-                        )
-                        var secondBuffer = vImage_Buffer(
-                            data: secondBytes.baseAddress!,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: rowBytes
-                        )
-                        var outputBuffer = vImage_Buffer(
-                            data: outputBytes.baseAddress!,
-                            height: vImagePixelCount(height),
-                            width: vImagePixelCount(width),
-                            rowBytes: rowBytes
-                        )
-
-                        error = vImageBoxConvolve_ARGB8888(
-                            &sourceBuffer, &firstBuffer, nil, 0, 0,
-                            kernelSize, kernelSize, nil, flags
-                        )
-                        guard error == kvImageNoError else { return }
-                        error = vImageBoxConvolve_ARGB8888(
-                            &firstBuffer, &secondBuffer, nil, 0, 0,
-                            kernelSize, kernelSize, nil, flags
-                        )
-                        guard error == kvImageNoError else { return }
-                        error = vImageBoxConvolve_ARGB8888(
-                            &secondBuffer, &outputBuffer, nil, 0, 0,
-                            kernelSize, kernelSize, nil, flags
-                        )
-                    }
-                }
-            }
-        }
-        guard error == kvImageNoError,
-              let provider = CGDataProvider(data: Data(output) as CFData) else { return nil }
-
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: rowBytes,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
     }
 
     private static func drawSelectionIndicator(for element: AnnotationElement, ctx: CGContext, ox: CGFloat, oy: CGFloat) {
@@ -1524,13 +1458,16 @@ class AnnotationRenderer {
         // Export from the already-cropped frozen selection. This keeps the
         // Mosaic source in the same local coordinate space as its target
         // and prevents screen-space offsets from selecting unrelated pixels.
+        let mosaicElements = annotations.filter { $0.tool == .mosaic }
         let mosaicSource = AnnotationMosaicSource(
             image: baseImage,
-            selectionOriginInImage: annotationOrigin
+            selectionOriginInImage: annotationOrigin,
+            selectionBoundsInImage: NSRect(origin: .zero, size: size),
+            excludedLocalRects: mosaicElements.map(\.normalizedRect)
         )
         let canvasRect = NSRect(origin: .zero, size: size)
         // Draw mosaic elements first (bottom layer) so they only pixelate the original image
-        for element in annotations where element.tool == .mosaic {
+        for element in mosaicElements {
             draw(
                 element: element,
                 in: context,

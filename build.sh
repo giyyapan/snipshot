@@ -97,6 +97,7 @@ swiftc \
     "$PROJECT_DIR/Snipshot/PinWindow.swift" \
     "$PROJECT_DIR/Snipshot/SettingsWindow.swift" \
     "$PROJECT_DIR/Snipshot/OnboardingWindow.swift" \
+    "$PROJECT_DIR/Snipshot/PrivacyMosaic.swift" \
     "$PROJECT_DIR/Snipshot/Annotation.swift" \
     "$PROJECT_DIR/Snipshot/AIProvider.swift" \
     "$PROJECT_DIR/Snipshot/AIService.swift" \
